@@ -418,6 +418,9 @@ not backfilled here.
   each processed `.msg` ended up, and the output folder at the end (#90).
 
 ### Fixed
+- `batch` keeps commands added to `toProcess.txt` during a run for the next
+  run, along with comments and blank lines. Scheduled runs no longer open
+  a console window for each command or `schtasks` call (issue #147).
 - Fixes from a repo review (issue #154):
   - `clipsave` no longer zips a folder into itself when the copied folder
     holds Downloads (your home folder, say): the archive is left out, so
