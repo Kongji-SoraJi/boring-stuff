@@ -251,6 +251,66 @@ def test_completed_command_line_is_removed_even_on_failure(tmp_path, monkeypatch
     assert batch.read_queue(tmp_path / "toProcess.txt") == []
 
 
+def test_additions_during_a_run_wait_for_the_next_run(tmp_path, monkeypatch):
+    queue_path = tmp_path / "toProcess.txt"
+    queue_path.write_bytes(b"# morning\n  cmd-a  \n\ncmd-b\n")
+    calls = []
+
+    def fake_run(args, **kw):
+        calls.append(args)
+        if args == ["cmd-a"]:
+            with queue_path.open("ab") as f:
+                f.write(b"  # later\r\ncmd-a\r\ncmd-c")
+            return fake_result(returncode=1)
+        return fake_result()
+
+    monkeypatch.setattr(batch.subprocess, "run", fake_run)
+    batch.process_queue_file(tmp_path)
+
+    assert calls == [["cmd-a"], ["cmd-b"]]
+    assert queue_path.read_bytes() == b"# morning\n\n  # later\r\ncmd-a\r\ncmd-c"
+
+
+@pytest.mark.parametrize("updated", ["cmd-a\ncmd-b\n", "cmd-b\n"])
+def test_retry_uses_the_latest_queue(tmp_path, monkeypatch, updated):
+    queue_path = tmp_path / "toProcess.txt"
+    queue_path.write_text("cmd-a\n", encoding="utf-8")
+    real_replace = Path.replace
+
+    def locked_once(self, target):
+        monkeypatch.setattr(Path, "replace", real_replace)
+        target.write_text(updated, encoding="utf-8")
+        raise PermissionError("queue in use")
+
+    monkeypatch.setattr(Path, "replace", locked_once)
+    monkeypatch.setattr(batch.subprocess, "run", lambda args, **kw: fake_result())
+    batch.process_queue_file(tmp_path)
+
+    assert batch.read_queue(queue_path) == ["cmd-b"]
+    assert not queue_path.with_suffix(".txt.tmp").exists()
+
+
+@pytest.mark.parametrize("replacement", ["cmd-b", None])
+def test_does_not_overwrite_a_replaced_or_deleted_queue(tmp_path, monkeypatch, replacement):
+    queue_path = tmp_path / "toProcess.txt"
+    queue_path.write_text("cmd-a\n", encoding="utf-8")
+
+    def fake_run(args, **kw):
+        if replacement is None:
+            queue_path.unlink()
+        else:
+            queue_path.write_text(replacement, encoding="utf-8")
+        return fake_result()
+
+    monkeypatch.setattr(batch.subprocess, "run", fake_run)
+    batch.process_queue_file(tmp_path)
+
+    if replacement is None:
+        assert not queue_path.exists()
+    else:
+        assert queue_path.read_text(encoding="utf-8") == replacement
+
+
 # --- process_queue_file: edge cases ---
 
 
@@ -476,6 +536,7 @@ def test_the_command_is_started_from_its_own_path_without_a_shell(tmp_path, monk
     args, kwargs = calls[0]
     assert args == [r"C:\venv\Scripts\cmd-a.exe", "x y", "&", "calc"]  # "&" is just an argument
     assert not kwargs.get("shell")
+    assert kwargs["creationflags"] == getattr(batch.subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def test_a_refused_line_is_logged_and_removed_and_the_queue_goes_on(tmp_path, monkeypatch, capsys):
