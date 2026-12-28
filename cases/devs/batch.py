@@ -89,21 +89,54 @@ def read_queue(queue_path):
 
 
 def write_queue(queue_path, lines):
-    """Atomically rewrite queue_path with `lines` - written to a temp file
+    text = "".join(f"{line}{os.linesep}" for line in lines)
+    _rewrite_queue(queue_path, lambda: text)
+
+
+def remove_completed_line(queue_path, line):
+    """Remove one occurrence from the latest queue. The run uses its
+    original list, so lines added while a command ran wait for next time."""
+
+    def remaining_text():
+        try:
+            with queue_path.open(encoding="utf-8", newline="") as f:
+                lines = f.read().splitlines(keepends=True)
+        except FileNotFoundError:
+            return None
+
+        for index, raw in enumerate(lines):
+            if raw.strip() == line:
+                del lines[index]
+                return "".join(lines)
+        return None
+
+    _rewrite_queue(queue_path, remaining_text)
+
+
+def _rewrite_queue(queue_path, get_text):
+    """Atomically rewrite queue_path with get_text() - written to a temp file
     in the same directory, then moved into place with os.replace (atomic
     on Windows for a same-volume move), so a crash mid-write leaves either
-    the old or the new content, never a truncated file.
+    the old or the new content, never a truncated file. None means leave
+    the queue alone.
 
-    The move itself is retried a few times on PermissionError - on Windows
+    The rewrite is retried a few times on PermissionError - on Windows
     it can transiently fail (antivirus/indexer briefly holding the
     just-written temp file) even though nothing is actually wrong; this
     has been observed for real, not just theorized."""
     tmp_path = queue_path.with_suffix(queue_path.suffix + ".tmp")
-    tmp_path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
-
+    staged = False
     attempts = 5
     for attempt in range(1, attempts + 1):
         try:
+            # A sync or edit may have changed the file during the retry delay.
+            text = get_text()
+            if text is None:
+                if staged:
+                    tmp_path.unlink(missing_ok=True)
+                return
+            tmp_path.write_text(text, encoding="utf-8", newline="")
+            staged = True
             tmp_path.replace(queue_path)
             return
         except PermissionError:
@@ -210,7 +243,13 @@ def run_command_line(line):
     args = resolve_line(line)
     if isinstance(args, Refused):
         return args
-    return subprocess.run(args, capture_output=True, text=True, env={**os.environ, IN_BATCH: "1"})
+    return subprocess.run(
+        args,
+        capture_output=True,
+        text=True,
+        env={**os.environ, IN_BATCH: "1"},
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
 
 
 def process_queue_file(cloud_folder, dry_run=False):
@@ -238,14 +277,12 @@ def process_queue_file(cloud_folder, dry_run=False):
     logs_dir = cloud_folder / LOGS_FOLDER_NAME
     logs_dir.mkdir(parents=True, exist_ok=True)
 
-    remaining = list(lines)
     for line in lines:
         print(f"Running: {line}")
         result = run_command_line(line)
 
         now = datetime.now()
-        remaining.pop(0)
-        write_queue(queue_path, remaining)
+        remove_completed_line(queue_path, line)
 
         paths = log_paths(logs_dir, now.strftime("%Y-%m-%d"))
         if result.returncode == 0:
